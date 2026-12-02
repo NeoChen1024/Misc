@@ -1,6 +1,8 @@
-// cc-statusline — compact single-line Claude Code statusline (16-colour)
+// cc-statusline — compact single-line Claude Code / Antigravity CLI statusline (16-colour)
 //
 // Reads the statusline JSON from stdin and prints one line.
+// Supports both Claude Code and Antigravity CLI (agy) JSON payloads via field
+// fallbacks.
 // Usage: cc-statusline < statusline.json
 //
 // Never forks: user/host come from the OS API, the git branch is read
@@ -53,6 +55,32 @@ std::string_view trim(std::string_view s)
 	while(!s.empty() && s.front() == ' ')
 		s.remove_prefix(1);
 	return s;
+}
+
+char ascii_lower(char c)
+{
+	return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool contains_icase(std::string_view hay, std::string_view needle)
+{
+	if(needle.empty() || needle.size() > hay.size())
+		return false;
+	for(std::size_t i = 0; i + needle.size() <= hay.size(); ++i)
+	{
+		bool match = true;
+		for(std::size_t j = 0; j < needle.size(); ++j)
+		{
+			if(ascii_lower(hay[i + j]) != ascii_lower(needle[j]))
+			{
+				match = false;
+				break;
+			}
+		}
+		if(match)
+			return true;
+	}
+	return false;
 }
 
 // UTF-8 <-> fs::path without going through the (Windows ANSI) narrow codepage
@@ -211,8 +239,7 @@ bool same_path_char(char a, char b)
 #ifdef _WIN32
 	if(is_sep(a) && is_sep(b))
 		return true;
-	auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
-	return lower(a) == lower(b);
+	return ascii_lower(a) == ascii_lower(b);
 #else
 	return a == b;
 #endif
@@ -341,6 +368,34 @@ struct Info
 	std::optional<long long> added, removed;
 };
 
+std::optional<int> quota_pct(const json &bucket)
+{
+	if(!bucket.is_object())
+		return std::nullopt;
+	if(const json *d = dig(bucket, {"disabled"}); d && d->is_boolean() && d->get<bool>())
+		return std::nullopt;
+	if(auto r = num(bucket, {"remaining_fraction"}))
+		return pct(*r * 100);
+	return std::nullopt;
+}
+
+// Antigravity quota buckets are keyed like "gemini-5h", "gemini-weekly",
+// "3p-5h", "3p-weekly". Prefer the prefix matching the active model, then
+// fall back to any enabled bucket with the same window suffix.
+std::optional<int> quota_window(const json &quota, std::string_view prefer, std::string_view window)
+{
+	const std::string dash = "-" + std::string(window);
+	if(auto it = quota.find(std::string(prefer) + dash); it != quota.end())
+		return quota_pct(*it);
+	for(const auto &[key, val] : quota.items())
+	{
+		if(key == window || std::string_view(key).ends_with(dash))
+			if(auto v = quota_pct(val))
+				return v;
+	}
+	return std::nullopt;
+}
+
 Info collect(const json &j)
 {
 	Info in;
@@ -354,8 +409,18 @@ Info collect(const json &j)
 	in.branch = git_branch(in.cwd);
 
 	in.model = str(j, {"model", "display_name"});
+	if(in.model.empty())
+		in.model = str(j, {"model", "id"});
 	in.effort = str(j, {"effort", "level"});
+	if(in.effort.empty())
+		in.effort = str(j, {"model", "effort"});
+	// Antigravity display_name often embeds effort, e.g. "Gemini 4 Argon (Medium)"
+	if(!in.effort.empty() && contains_icase(in.model, "(" + in.effort + ")"))
+		in.effort.clear();
+
 	in.session = str(j, {"session_name"});
+	if(in.session.empty())
+		in.session = str(j, {"conversation_title"});
 	in.vim = str(j, {"vim", "mode"});
 
 	in.ctx = pct(num(j, {"context_window", "used_percentage"}));
@@ -363,6 +428,20 @@ Info collect(const json &j)
 		in.five = pct(100 - *u);
 	if(auto u = num(j, {"rate_limits", "seven_day", "used_percentage"}))
 		in.week = pct(100 - *u);
+	if(!in.five || !in.week)
+	{
+		if(const json *quota = dig(j, {"quota"}); quota && quota->is_object())
+		{
+			const std::string model_id = str(j, {"model", "id"});
+			const std::string_view prefer =
+				contains_icase(in.model, "gemini") || contains_icase(model_id, "gemini")
+					? "gemini" : "3p";
+			if(!in.five)
+				in.five = quota_window(*quota, prefer, "5h");
+			if(!in.week)
+				in.week = quota_window(*quota, prefer, "weekly");
+		}
+	}
 
 	const json *observed = dig(j, {"prompt_cache", "caching_observed"});
 	const json *warm = dig(j, {"prompt_cache", "warm"});
@@ -375,8 +454,24 @@ Info collect(const json &j)
 	}
 	if(auto r = num(j, {"prompt_cache", "hit_ratio"}))
 		in.hit = pct(*r * 100);
+	else if(in.cold.empty())
+	{
+		// Fallback when prompt_cache is absent (e.g. Antigravity): compute
+		// single-turn hit ratio from context_window.current_usage.
+		auto read = num(j, {"context_window", "current_usage", "cache_read_input_tokens"});
+		if(read && *read > 0)
+		{
+			double total = *read
+				+ num(j, {"context_window", "current_usage", "input_tokens"}).value_or(0.0)
+				+ num(j, {"context_window", "current_usage", "cache_creation_input_tokens"}).value_or(0.0);
+			if(total > 0)
+				in.hit = pct(*read / total * 100);
+		}
+	}
 
 	in.cost = num(j, {"cost", "total_cost_usd"});
+	if(!in.cost)
+		in.cost = num(j, {"cost", "total_usd"});
 	if(auto a = num(j, {"cost", "total_lines_added"}))
 		in.added = std::llround(*a);
 	if(auto r = num(j, {"cost", "total_lines_removed"}))
